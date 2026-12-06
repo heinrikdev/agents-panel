@@ -379,6 +379,8 @@ class _TabletDeckState extends State<TabletDeck> {
                         child: AiPanel(
                           extras: extras.extras,
                           battery: widget.battery.battery,
+                          onUse: extras.useAccount,
+                          onLogin: extras.loginAccount,
                         ),
                       ),
                       SizedBox.square(

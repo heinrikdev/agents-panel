@@ -4,6 +4,7 @@ import 'dart:io';
 
 import 'package:agents_deck_ui/agents_deck_ui.dart';
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter/widgets.dart';
 
 import 'battery.dart';
@@ -33,8 +34,21 @@ class Extras {
     this.goal,
     this.fableToday,
     this.fableGoal,
+    this.kind = 'claude',
+    this.session,
+    this.accounts = const [],
     required this.fetchedAt,
   });
+
+  /// Whose usage the left panel shows: the active account's, 'claude' or
+  /// 'codex'.
+  final String kind;
+
+  /// Codex's 5-hour window.
+  final Usage? session;
+
+  /// The account switch: each Claude account, then Codex.
+  final List<Account> accounts;
 
   final String plan;
   final Usage? week, fable;
@@ -103,9 +117,52 @@ class Extras {
       goal: (_obj(ai?['today'])['goal'] as num?)?.round(),
       fableToday: (_obj(ai?['fableToday'])['percent'] as num?)?.round(),
       fableGoal: (_obj(ai?['fableToday'])['goal'] as num?)?.round(),
+      kind: ai?['kind'] == 'codex' ? 'codex' : 'claude',
+      session: ai?['session'] is Map
+          ? Usage.fromJson(_obj(ai!['session']))
+          : null,
+      accounts: [
+        if (j['accounts'] case final List list)
+          for (final a in list)
+            if (a is Map && a['id'] is String) Account.fromJson(_obj(a)),
+      ],
       fetchedAt: DateTime.now(),
     );
   }
+}
+
+/// One login the deck can run agents in: a Claude account (agentctl's
+/// accounts) or Codex.
+@immutable
+class Account {
+  const Account({
+    required this.id,
+    required this.kind,
+    required this.name,
+    this.color = 'ink',
+    this.plan = '',
+    this.login = 'ok',
+    this.active = false,
+    this.week,
+  });
+
+  final String id, kind, name, color, plan;
+
+  /// 'ok', 'expired' (Claude renews it once an agent runs in it) or 'none'.
+  final String login;
+  final bool active;
+  final int? week;
+
+  static Account fromJson(Map<String, dynamic> j) => Account(
+    id: j['id'] as String,
+    kind: j['kind'] == 'codex' ? 'codex' : 'claude',
+    name: j['name'] is String ? j['name'] as String : '',
+    color: j['color'] is String ? j['color'] as String : 'ink',
+    plan: j['plan'] is String ? j['plan'] as String : '',
+    login: j['login'] is String ? j['login'] as String : 'ok',
+    active: j['active'] == true,
+    week: (j['week'] as num?)?.round(),
+  );
 }
 
 @immutable
@@ -292,6 +349,21 @@ class ExtrasClient {
     final j = await _get('/v1/sessions/$id');
     if (j is! Map) throw StateError('bad answer');
     return Session.fromJson(j.cast<String, dynamic>());
+  }
+
+  /// `POST /v1/accounts/use {"id"}`: the account new agents run in (and
+  /// whose usage the panel shows).
+  Future<String?> useAccount(String id) async {
+    final (_, err) = await _post('/v1/accounts/use', {'id': id});
+    unawaited(_tick());
+    return err;
+  }
+
+  /// `POST /v1/accounts/login {"id"}`: a login in iTerm on the Mac (no id:
+  /// a new Claude account); it becomes the active one once it's in.
+  Future<String?> loginAccount(String? id) async {
+    final (_, err) = await _post('/v1/accounts/login', {'id': ?id});
+    return err;
   }
 
   /// `POST /v1/resume {"id"}`: continues a conversation as an agent.
@@ -589,11 +661,19 @@ class _Panel extends StatelessWidget {
     this.chip,
     required this.children,
     this.footer = '',
+    this.top,
+    this.titleNote = '',
   });
 
   final String title, footer;
   final String? chip;
   final List<Widget> children;
+
+  /// Above the title (the account switch).
+  final Widget? top;
+
+  /// Dim, after the title (the account's name).
+  final String titleNote;
 
   @override
   Widget build(BuildContext context) {
@@ -602,6 +682,7 @@ class _Panel extends StatelessWidget {
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.start,
         children: [
+          if (top case final t?) ...[t, const SizedBox(height: 22)],
           Row(
             children: [
               Text(
@@ -612,6 +693,17 @@ class _Panel extends StatelessWidget {
                   weight: 700,
                 ).copyWith(letterSpacing: 2.5),
               ),
+              if (titleNote.isNotEmpty) ...[
+                const SizedBox(width: 10),
+                Flexible(
+                  child: Text(
+                    titleNote,
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: DeckHud.rm(14, _muted),
+                  ),
+                ),
+              ],
               const Spacer(),
               if (chip case final c? when c.isNotEmpty)
                 Container(
@@ -650,11 +742,25 @@ String _age(Extras? x) {
   return '';
 }
 
-/// Left: Claude's week and Fable's week.
+/// Left: the active account's usage (Claude's week and Fable's week, or
+/// Codex's week and 5 hours), under the account switch.
 class AiPanel extends StatelessWidget {
-  const AiPanel({super.key, required this.extras, required this.battery});
+  const AiPanel({
+    super.key,
+    required this.extras,
+    required this.battery,
+    this.onUse,
+    this.onLogin,
+  });
 
   final ValueListenable<Extras?> extras;
+
+  /// Tap an account: new agents run in it; the error, if it didn't.
+  final Future<String?> Function(String id)? onUse;
+
+  /// Hold an account (log it in again), or "+" (null: a new Claude account):
+  /// a login in iTerm on the Mac.
+  final Future<String?> Function(String? id)? onLogin;
 
   /// This device's battery: the footer, in place of when usage was read.
   final ValueListenable<Battery?> battery;
@@ -675,11 +781,51 @@ class AiPanel extends StatelessWidget {
             footer = x.aiStale
                 ? 'usage at ${x.aiAsOf == null ? '–' : _hhmm(x.aiAsOf!)} (stale)'
                 : x.aiAsOf == null
-                ? 'no active claude login'
+                ? 'no active login'
                 : 'usage at ${_hhmm(x.aiAsOf!)}';
           }
+          final accounts = x?.accounts ?? const <Account>[];
+          final active = accounts.where((a) => a.active).firstOrNull;
+          final switcher = onUse != null && accounts.isNotEmpty
+              ? AccountSwitch(
+                  accounts: accounts,
+                  onUse: onUse!,
+                  onLogin: onLogin,
+                )
+              : null;
+          if (x?.kind == 'codex') {
+            final session = x?.session;
+            return _Panel(
+              top: switcher,
+              title: 'CODEX',
+              chip: x?.plan,
+              footer: footer,
+              children: [
+                _today('today', x?.today, x?.goal),
+                const SizedBox(height: 30),
+                _Meter(
+                  label: 'week',
+                  value: week?.percent == null ? '—' : '${week!.percent}%',
+                  percent: week?.percent,
+                  sub: _renews(week?.resetsAt),
+                ),
+                const SizedBox(height: 30),
+                _Meter(
+                  label: '5 hours',
+                  value: session?.percent == null
+                      ? '—'
+                      : '${session!.percent}%',
+                  percent: session?.percent,
+                  sub: _renews(session?.resetsAt),
+                ),
+              ],
+            );
+          }
+          final claudes = accounts.where((a) => a.kind == 'claude').length;
           return _Panel(
+            top: switcher,
             title: 'CLAUDE',
+            titleNote: claudes > 1 ? active?.name ?? '' : '',
             chip: x?.plan,
             footer: footer,
             children: [
@@ -712,6 +858,198 @@ class AiPanel extends StatelessWidget {
             ],
           );
         },
+      ),
+    );
+  }
+}
+
+/// The accounts as small squares above the usage: tap one to make it the
+/// one new agents run in (the panel shows its usage), hold it to log in
+/// again; "+" logs in a new Claude account. Logins happen in iTerm on the
+/// Mac, its browser there.
+class AccountSwitch extends StatefulWidget {
+  const AccountSwitch({
+    super.key,
+    required this.accounts,
+    required this.onUse,
+    this.onLogin,
+  });
+
+  final List<Account> accounts;
+  final Future<String?> Function(String id) onUse;
+  final Future<String?> Function(String? id)? onLogin;
+
+  @override
+  State<AccountSwitch> createState() => _AccountSwitchState();
+}
+
+class _AccountSwitchState extends State<AccountSwitch> {
+  /// Tapped, until the Mac's answer shows it active.
+  String? _pending;
+  String? _note;
+  Timer? _clear;
+
+  @override
+  void dispose() {
+    _clear?.cancel();
+    super.dispose();
+  }
+
+  void _say(String? note) {
+    _clear?.cancel();
+    setState(() => _note = note);
+    if (note != null) {
+      _clear = Timer(const Duration(seconds: 12), () {
+        if (mounted) setState(() => _note = null);
+      });
+    }
+  }
+
+  Future<void> _use(Account a) async {
+    if (a.login == 'none') return _login(a.id);
+    setState(() => _pending = a.id);
+    final err = await widget.onUse(a.id);
+    if (!mounted) return;
+    setState(() => _pending = null);
+    _say(err);
+  }
+
+  Future<void> _login(String? id) async {
+    final login = widget.onLogin;
+    if (login == null) return;
+    _say('log in on the mac (iTerm and the browser)…');
+    final err = await login(id);
+    if (!mounted) return;
+    if (err != null) _say(err);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final pending = _pending;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        Wrap(
+          spacing: 10,
+          runSpacing: 10,
+          children: [
+            for (final a in widget.accounts)
+              _AccountSquare(
+                key: Key('account-${a.id}'),
+                account: a,
+                on: pending == null ? a.active : pending == a.id,
+                onTap: () => _use(a),
+                onHold: widget.onLogin == null ? null : () => _login(a.id),
+              ),
+            if (widget.onLogin != null)
+              _AccountSquare(
+                key: const Key('account-add'),
+                onTap: () => _login(null),
+              ),
+          ],
+        ),
+        if (_note case final n?) ...[
+          const SizedBox(height: 8),
+          Text(
+            n,
+            maxLines: 2,
+            overflow: TextOverflow.ellipsis,
+            style: DeckHud.mono(size: 13, color: DeckHud.accent),
+          ),
+        ],
+      ],
+    );
+  }
+}
+
+/// One account: its initial (GPT for Codex) in its colour, filled when on;
+/// dim when its login expired or there is none. No account: "+".
+class _AccountSquare extends StatefulWidget {
+  const _AccountSquare({
+    super.key,
+    this.account,
+    this.on = false,
+    required this.onTap,
+    this.onHold,
+  });
+
+  final Account? account;
+  final bool on;
+  final VoidCallback onTap;
+  final VoidCallback? onHold;
+
+  @override
+  State<_AccountSquare> createState() => _AccountSquareState();
+}
+
+class _AccountSquareState extends State<_AccountSquare> {
+  var _down = false;
+
+  void _press(bool down) {
+    if (down != _down) setState(() => _down = down);
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final a = widget.account;
+    final tone = a == null
+        ? DeckHud.ink
+        : a.kind == 'codex'
+        ? DeckHud.ink
+        : hatColor(a.color).$1;
+    final out = a != null && a.login != 'ok';
+    final on = widget.on;
+    final fill = _down ? DeckHud.ink : (on ? tone : null);
+    final ink = _down || on ? DeckHud.bg : (out ? _muted : tone);
+    final label = a == null
+        ? '+'
+        : a.kind == 'codex'
+        ? 'GPT'
+        : a.name.isEmpty
+        ? '?'
+        : a.name.characters.first.toUpperCase();
+    return Semantics(
+      button: true,
+      selected: on,
+      label: a == null ? 'add an account' : a.name,
+      child: GestureDetector(
+        behavior: HitTestBehavior.opaque,
+        onTapDown: (_) => _press(true),
+        onTapUp: (_) => _press(false),
+        onTapCancel: () => _press(false),
+        onTap: widget.onTap,
+        onLongPress: widget.onHold == null
+            ? null
+            : () {
+                _press(false);
+                HapticFeedback.mediumImpact();
+                widget.onHold!();
+              },
+        child: Container(
+          width: 46,
+          height: 46,
+          alignment: Alignment.center,
+          decoration: BoxDecoration(
+            color: fill,
+            borderRadius: BorderRadius.circular(10),
+            border: Border.all(
+              color: _down
+                  ? DeckHud.ink
+                  : on
+                  ? tone
+                  : (a == null || out ? _segOff : tone.withValues(alpha: 0.6)),
+              width: 2,
+            ),
+          ),
+          child: Text(
+            label,
+            style: DeckHud.rm(
+              label.length > 1 ? 13 : 20,
+              a == null ? _muted : ink,
+              weight: 700,
+            ),
+          ),
+        ),
       ),
     );
   }

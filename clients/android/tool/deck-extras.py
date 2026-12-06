@@ -46,6 +46,7 @@ Run by the LaunchAgent dev.raiget.agentsdeck-extras.
 
 import datetime
 import glob
+import hashlib
 import http.client
 import json
 import os
@@ -131,17 +132,23 @@ def log(msg):
 # --- Claude usage ---------------------------------------------------------
 
 
-def credential_names():
-    out = subprocess.run(
-        ["security", "dump-keychain"], capture_output=True, text=True
-    ).stdout
-    return sorted(set(re.findall(r'"svce"<blob>="(Claude Code-credentials[^"]*)"', out)))
+def _keychain_names(folder):
+    """The Keychain items Claude Code keeps a config folder's login in: its
+    name ends with the folder's hash; ~/.claude (no CLAUDE_CONFIG_DIR) has
+    the plain one too."""
+    folder = os.path.abspath(os.path.expanduser(folder)).rstrip("/")
+    names = ["Claude Code-credentials-" + hashlib.sha256(folder.encode()).hexdigest()[:8]]
+    if folder == os.path.expanduser("~/.claude"):
+        names.append("Claude Code-credentials")
+    return names
 
 
-def freshest_login():
-    """(token, plan) of the login whose access token expires last, if valid."""
-    best = None
-    for name in credential_names():
+def login_of(folder):
+    """(token, plan, expires, known) of the Claude login kept for a config
+    folder: token is None once it expired (Claude Code renews it while it
+    runs in that account); known says there is a login at all."""
+    best, known = None, False
+    for name in _keychain_names(folder):
         raw = subprocess.run(
             ["security", "find-generic-password", "-s", name, "-w"],
             capture_output=True,
@@ -151,16 +158,19 @@ def freshest_login():
             o = json.loads(raw).get("claudeAiOauth") or {}
         except ValueError:
             continue
+        if not o.get("accessToken"):
+            continue
+        known = True
         exp = (o.get("expiresAt") or 0) / 1000
-        if o.get("accessToken") and exp > time.time() and (best is None or exp > best[0]):
-            best = (exp, o["accessToken"], o.get("subscriptionType") or "")
-    return (best[1], best[2]) if best else (None, None)
+        if best is None or exp > best[2]:
+            best = (o["accessToken"], o.get("subscriptionType") or "", exp)
+    if best is None:
+        return None, None, 0, False
+    token = best[0] if best[2] > time.time() else None
+    return token, best[1], best[2], known
 
 
-def fetch_usage():
-    token, plan = freshest_login()
-    if not token:
-        return None
+def fetch_usage(token, plan):
     req = urllib.request.Request(
         USAGE_URL,
         headers={
@@ -187,20 +197,23 @@ def fetch_usage():
     if week is None and isinstance(d.get("seven_day"), dict):
         sd = d["seven_day"]
         week = {"percent": sd.get("utilization"), "resetsAt": sd.get("resets_at")}
-    return {"plan": plan, "week": week, "models": models, "asOf": time.time()}
+    return {"kind": "claude", "plan": plan, "week": week, "models": models, "asOf": time.time()}
 
 
 DAY_FILE = os.path.expanduser("~/.local/share/agentsdeck-extras/usage-day.json")
 
 
-def today_usage(ai):
+def today_usage(ai, key):
     """Today, for the week and for Fable's week: how much went (the rise of
     its % since midnight, kept across restarts) and the day's goal (what was
     left this morning, spread over the days until it resets, so the week ends
     at 100%)."""
     today = time.strftime("%F")
+    path = os.path.join(os.path.dirname(DAY_FILE), f"usage-day-{re.sub(r'[^A-Za-z0-9_-]', '_', key)}.json")
+    if not os.path.exists(path) and key.startswith("claude:") and os.path.exists(DAY_FILE):
+        os.replace(DAY_FILE, path)  # before accounts: the one login's day
     try:
-        with open(DAY_FILE) as f:
+        with open(path) as f:
             d = json.load(f)
     except (OSError, ValueError):
         d = {}
@@ -233,48 +246,344 @@ def today_usage(ai):
     fable = next((m for m in ai.get("models") or [] if "fable" in m.get("name", "").lower()), None)
     out = {"week": track("week", ai.get("week")), "fable": track("fable", fable)}
     os.makedirs(os.path.dirname(DAY_FILE), mode=0o700, exist_ok=True)
-    with open(DAY_FILE + ".tmp", "w") as f:
+    with open(path + ".tmp", "w") as f:
         json.dump(d, f)
-    os.replace(DAY_FILE + ".tmp", DAY_FILE)
+    os.replace(path + ".tmp", path)
     return out
 
 
-AI_CACHE = os.path.expanduser("~/Library/Caches/agentsdeck-extras-ai.json")
+USAGE_CACHE = os.path.expanduser("~/Library/Caches/agentsdeck-extras-usage.json")
+TOOL_FILE = os.path.expanduser("~/.local/share/agentsdeck-extras/tool.json")
+CODEX_HOME = os.path.expanduser(os.environ.get("CODEX_HOME") or "~/.codex")
+CODEX = shutil.which("codex", path="/opt/homebrew/bin:/usr/local/bin") or \
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+CLAUDE = shutil.which("claude", path=os.path.expanduser("~/.local/bin") + ":/opt/homebrew/bin:/usr/local/bin") or "claude"
+COLOURS = ["teal", "yellow", "green", "purple", "pink", "blue", "sky"]
+usage_by = {}  # account id -> its last usage (the panel's numbers)
+ai_wake = threading.Event()
+
+
+def deck_accounts():
+    """([{name, dir, color}], the default's name): agentctl's Claude
+    accounts (config.json); none registered is ~/.claude alone."""
+    try:
+        with open(os.path.join(DECK, "config.json")) as f:
+            d = json.load(f)
+    except (OSError, ValueError):
+        d = {}
+    out = [
+        {"name": a["name"], "dir": os.path.expanduser(a["dir"]), "color": a.get("color") or "ink"}
+        for a in d.get("accounts") or []
+        if isinstance(a, dict) and isinstance(a.get("name"), str) and isinstance(a.get("dir"), str)
+    ]
+    if not out:
+        return [{"name": "claude", "dir": os.path.expanduser("~/.claude"), "color": "ink"}], "claude"
+    default = d.get("account")
+    if default not in [a["name"] for a in out]:
+        default = out[0]["name"]
+    return out, default
+
+
+def tool():
+    """What new agents run: "claude" (in agentctl's default account) or
+    "codex" (the deck's account switch)."""
+    try:
+        with open(TOOL_FILE) as f:
+            t = json.load(f).get("tool")
+        return t if t in ("claude", "codex") else "claude"
+    except (OSError, ValueError, AttributeError):
+        return "claude"
+
+
+def set_tool(t):
+    os.makedirs(os.path.dirname(TOOL_FILE), mode=0o700, exist_ok=True)
+    with open(TOOL_FILE + ".tmp", "w") as f:
+        json.dump({"tool": t}, f)
+    os.replace(TOOL_FILE + ".tmp", TOOL_FILE)
+
+
+def codex_logged_in():
+    return os.path.exists(os.path.join(CODEX_HOME, "auth.json"))
+
+
+def _iso(ts):
+    return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).isoformat()
+
+
+def codex_usage():
+    """Codex's limits as its last turn saw them (the session logs carry
+    them): the 5-hour window and the week, ChatGPT's plan."""
+    files = glob.glob(os.path.join(CODEX_HOME, "sessions", "*", "*", "*", "rollout-*.jsonl"))
+    for path in sorted(files, key=os.path.getmtime, reverse=True)[:8]:
+        try:
+            with open(path, "rb") as f:
+                f.seek(max(os.path.getsize(path) - 400_000, 0))
+                lines = f.read().decode("utf-8", "replace").splitlines()
+        except OSError:
+            continue
+        for line in reversed(lines):
+            if '"rate_limits"' not in line:
+                continue
+            try:
+                o = json.loads(line)
+            except ValueError:
+                continue
+            rl = (o.get("payload") or {}).get("rate_limits") or o.get("rate_limits")
+            if not isinstance(rl, dict):
+                continue
+
+            def window(w):
+                if not isinstance(w, dict) or w.get("used_percent") is None:
+                    return None
+                reset = w.get("resets_at")
+                pct = w["used_percent"]
+                if isinstance(reset, (int, float)) and reset < time.time():
+                    pct = 0  # it reset since
+                return {"percent": pct, "resetsAt": _iso(reset) if isinstance(reset, (int, float)) else None}
+
+            return {
+                "kind": "codex",
+                "plan": rl.get("plan_type") or "",
+                "week": window(rl.get("secondary")),
+                "session": window(rl.get("primary")),
+                "models": [],
+                "asOf": os.path.getmtime(path),
+            }
+    return None
+
+
+def accounts_now():
+    """The panel's account switch: each Claude account, then Codex; which
+    one is on (new agents run in it, the panel shows its usage)."""
+    claude, default = deck_accounts()
+    on = "codex" if tool() == "codex" and codex_logged_in() else f"claude:{default}"
+    out = []
+    for a in claude:
+        token, plan, _, known = login_of(a["dir"])
+        out.append({
+            "id": f"claude:{a['name']}", "kind": "claude", "name": a["name"],
+            "color": a["color"], "dir": a["dir"], "plan": plan or "",
+            "login": "ok" if token else "expired" if known else "none",
+            "token": token,
+        })
+    out.append({
+        "id": "codex", "kind": "codex", "name": "codex", "color": "ink", "plan": "",
+        "login": "ok" if codex_logged_in() else "none", "token": None,
+    })
+    for a in out:
+        a["active"] = a["id"] == on
+    return out, on
+
+
+def _publish(accounts, on):
+    """state["accounts"] (no tokens) and state["ai"]: the active account's
+    usage."""
+    view = []
+    for a in accounts:
+        u = usage_by.get(a["id"]) or {}
+        view.append({
+            "id": a["id"], "kind": a["kind"], "name": a["name"], "color": a["color"],
+            "plan": a["plan"] or u.get("plan") or "", "login": a["login"], "active": a["active"],
+            "week": (u.get("week") or {}).get("percent"),
+        })
+    with lock:
+        state["accounts"] = view
+        state["active"] = on
+        ai = usage_by.get(on)
+        state["ai"] = dict(ai) if ai else None
 
 
 def ai_loop():
     # The last numbers, until the first check answers: a restart doesn't
     # blank the panel (and the usage endpoint answers 429 to quick retries).
     try:
-        with open(AI_CACHE) as f:
-            cached = json.load(f)
-        cached["stale"] = True
-        with lock:
-            state["ai"] = cached
-    except (OSError, ValueError):
-        pass
+        with open(USAGE_CACHE) as f:
+            for k, v in json.load(f).items():
+                usage_by[k] = {**v, "stale": True}
+    except (OSError, ValueError, AttributeError):
+        try:  # before accounts: the one login's numbers
+            with open(os.path.expanduser("~/Library/Caches/agentsdeck-extras-ai.json")) as f:
+                usage_by[f"claude:{deck_accounts()[1]}"] = {**json.load(f), "kind": "claude", "stale": True}
+        except (OSError, ValueError, TypeError):
+            pass
     while True:
-        try:
-            ai = fetch_usage()
-            if ai:
-                t = today_usage(ai)
-                ai["today"], ai["fableToday"] = t["week"], t["fable"]
-                try:
-                    with open(AI_CACHE, "w") as f:
-                        json.dump(ai, f)
-                except OSError:
-                    pass
-            with lock:
+        accounts, on = accounts_now()
+        _publish(accounts, on)
+        for a in accounts:
+            try:
+                if a["kind"] == "codex":
+                    ai = codex_usage() if a["login"] == "ok" else None
+                elif a["token"]:
+                    ai = fetch_usage(a["token"], a["plan"])
+                else:
+                    ai = None
                 if ai:
-                    state["ai"] = ai
-                elif state["ai"]:
-                    state["ai"]["stale"] = True
-        except Exception as e:  # network, 401 (token expired meanwhile), ...
-            log(f"usage: {type(e).__name__}: {e}")
-            with lock:
-                if state["ai"]:
-                    state["ai"]["stale"] = True
-        time.sleep(AI_EVERY)
+                    t = today_usage(ai, a["id"])
+                    ai["today"], ai["fableToday"] = t["week"], t["fable"]
+                    usage_by[a["id"]] = ai
+                elif a["id"] in usage_by:
+                    usage_by[a["id"]]["stale"] = True
+            except Exception as e:  # network, 401 (token expired meanwhile), ...
+                log(f"usage of {a['id']}: {type(e).__name__}: {e}")
+                if a["id"] in usage_by:
+                    usage_by[a["id"]]["stale"] = True
+        try:
+            with open(USAGE_CACHE, "w") as f:
+                json.dump(usage_by, f)
+        except OSError:
+            pass
+        _publish(accounts, on)
+        ai_wake.wait(AI_EVERY)
+        ai_wake.clear()
+
+
+def use_account(aid):
+    """(status, body): the account new agents run in and the panel shows."""
+    accounts, _ = accounts_now()
+    a = next((x for x in accounts if x["id"] == aid), None)
+    if a is None:
+        return 404, {"error": "no such account"}
+    if a["login"] == "none":
+        return 409, {"error": f"{a['name']} isn't logged in: hold it to log in"}
+    if a["kind"] == "codex":
+        set_tool("codex")
+    else:
+        if len(deck_accounts()[0]) > 1 or a["name"] != deck_accounts()[1]:
+            try:
+                r = run_agentctl(["account", "default", a["name"]], timeout=15)
+            except (OSError, subprocess.TimeoutExpired) as e:
+                return 500, {"error": str(e)}
+            if r.returncode != 0:
+                msg = (r.stderr or r.stdout).strip().splitlines()
+                return 500, {"error": msg[-1] if msg else "agentctl failed"}
+        set_tool("claude")
+    log(f"new agents run in {aid}")
+    accounts, on = accounts_now()
+    _publish(accounts, on)
+    ai_wake.set()
+    return 200, {"id": aid}
+
+
+def _iterm_run(cmd, title):
+    """A new iTerm tab running cmd (a login), brought to the front."""
+    esc = lambda v: v.replace("\\", "\\\\").replace('"', '\\"')
+    _iterm_to_front(_agent_ttys(), _last_pane()[1])
+    script = f"""
+tell application "iTerm2"
+  activate
+  if (count of windows) = 0 then
+    set w to (create window with default profile)
+  else
+    set w to current window
+    tell w to create tab with default profile
+  end if
+  tell current session of w
+    write text "{esc(cmd)}"
+    set name to "{esc(title)}"
+  end tell
+  activate
+end tell
+"""
+    try:
+        r = subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=30)
+        if r.returncode != 0:
+            log(f"iTerm: {r.stderr.strip()}")
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log(f"iTerm: {e}")
+        return False
+
+
+def _new_account_dir():
+    """~/.claude-2, ~/.claude-3, ...: the first not in use (no login, not an
+    account yet), with the default account's settings and CLAUDE.md."""
+    used = {a["dir"] for a in deck_accounts()[0]}
+    for n in range(2, 50):
+        d = os.path.expanduser(f"~/.claude-{n}")
+        if d in used or login_of(d)[3]:
+            continue
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        claude, default = deck_accounts()
+        src = next((a["dir"] for a in claude if a["name"] == default), None)
+        for f in ("settings.json", "CLAUDE.md"):
+            if src and os.path.exists(os.path.join(src, f)) and not os.path.exists(os.path.join(d, f)):
+                shutil.copy2(os.path.join(src, f), os.path.join(d, f))
+        return d
+    return None
+
+
+def _account_name(folder):
+    """A name for a new account: its email's first part."""
+    try:
+        with open(os.path.join(folder, ".claude.json")) as f:
+            email = (json.load(f).get("oauthAccount") or {}).get("emailAddress") or ""
+    except (OSError, ValueError, AttributeError):
+        email = ""
+    base = re.sub(r"[^a-z0-9-]", "", email.split("@")[0].lower())[:16] or "claude"
+    taken = {a["name"] for a in deck_accounts()[0]}
+    name, n = base, 2
+    while name in taken:
+        name, n = f"{base}{n}", n + 1
+    return name
+
+
+def _after_login(aid, folder, since, deadline):
+    """Waits for the login started in iTerm, then makes that account the
+    active one (a new one is added to agentctl's accounts first)."""
+    while time.time() < deadline:
+        time.sleep(3)
+        if aid == "codex":
+            try:
+                if os.path.getmtime(os.path.join(CODEX_HOME, "auth.json")) > since:
+                    time.sleep(1)
+                    use_account("codex")
+                    return
+            except OSError:
+                pass
+            continue
+        token, _, exp, _ = login_of(folder)
+        if not token or exp <= since:
+            continue
+        if aid is None:  # a new account
+            time.sleep(2)  # .claude.json gets the email after the token
+            name = _account_name(folder)
+            used = {a["color"] for a in deck_accounts()[0]}
+            colour = next((c for c in COLOURS if c not in used), "ink")
+            r = run_agentctl(["account", "add", name, folder, colour], timeout=15)
+            if r.returncode != 0:
+                log(f"account add {name}: {(r.stderr or r.stdout).strip()}")
+                return
+            CLAUDE_PROJECTS[:] = _claude_projects()
+            aid = f"claude:{name}"
+            log(f"added the Claude account {name} ({folder})")
+        use_account(aid)
+        return
+    log(f"login of {aid or 'a new account'}: gave up waiting")
+
+
+def login_account(aid):
+    """(status, body): logs an account in, in an iTerm tab on the Mac (the
+    browser opens there); once it's in, it becomes the active one. No id: a
+    new Claude account (a new config folder)."""
+    since = time.time()
+    if aid == "codex":
+        cmd, title, folder = f"'{CODEX}' login", "codex login", None
+    elif aid is None:
+        folder = _new_account_dir()
+        if not folder:
+            return 500, {"error": "no free ~/.claude-N folder"}
+        cmd, title = f"CLAUDE_CONFIG_DIR='{folder}' '{CLAUDE}' auth login", "claude login"
+    else:
+        a = next((x for x in deck_accounts()[0] if f"claude:{x['name']}" == aid), None)
+        if a is None:
+            return 404, {"error": "no such account"}
+        folder = a["dir"]
+        cmd, title = f"CLAUDE_CONFIG_DIR='{folder}' '{CLAUDE}' auth login", f"claude login · {a['name']}"
+    if not _iterm_run(cmd, title):
+        return 500, {"error": "couldn't open iTerm"}
+    threading.Thread(target=_after_login, args=(aid, folder, since, since + 15 * 60), daemon=True).start()
+    log(f"login of {aid or 'a new account'} in iTerm")
+    return 200, {"id": aid or ""}
 
 
 # --- This Mac -------------------------------------------------------------
@@ -571,7 +880,7 @@ def start_agent(name, create=False):
     if not os.path.isdir(path) or os.path.islink(path):
         return 404, {"error": f"no folder {name} in ~/projetos"}
     try:
-        r = run_agentctl(["new", path, "-d", "-c", "claude"], cwd=path, timeout=20)
+        r = run_agentctl(["new", path, "-d", "-c", tool()], cwd=path, timeout=20)
     except (OSError, subprocess.TimeoutExpired) as e:
         return 500, {"error": str(e)}
     if r.returncode != 0:
@@ -1584,7 +1893,8 @@ class Handler(BaseHTTPRequestHandler):
         if not self._allowed(scopes=("act", "admin")):
             self.send_error(403)
             return
-        if self.path not in ("/v1/new", "/v1/resume", "/v1/stop", "/v1/focus", "/v1/prompt", "/v1/rename"):
+        if self.path not in ("/v1/new", "/v1/resume", "/v1/stop", "/v1/focus", "/v1/prompt", "/v1/rename",
+                             "/v1/accounts/use", "/v1/accounts/login"):
             self.send_error(404)
             return
         try:
@@ -1604,6 +1914,11 @@ class Handler(BaseHTTPRequestHandler):
             code, out = send_prompt(body.get("id"), body.get("text"))
         elif self.path == "/v1/rename":
             code, out = rename_agent(body.get("id"), body.get("name"))
+        elif self.path == "/v1/accounts/use":
+            code, out = use_account(body.get("id"))
+        elif self.path == "/v1/accounts/login":
+            aid = body.get("id")
+            code, out = login_account(aid if isinstance(aid, str) and aid else None)
         else:
             code, out = resume_session(body.get("id"))
         self._json(code, out)

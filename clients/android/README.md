@@ -18,6 +18,12 @@ the left and the Mac's load on the right. One Flutter app for both, drawn with
   one fills up, and agents shift over when one leaves (no holes, page by page). Drag a
   tile onto a page's bar (or to a side of the screen and hold) to take it to
   another page.
+- **Accounts**: squares above the usage on the left, one per Claude account
+  (agentctl's) and one for Codex (ChatGPT). Tap one: new agents run in it
+  and the panel shows its limits (Codex: the week and 5 hours). Hold one to
+  log it in again; **+** logs in a new Claude account (`~/.claude-N`, added
+  to agentctl's accounts). The login opens in iTerm on the Mac, with the
+  browser there, and the account turns on once it's in.
 - **Chat** (the bubble beside back on an agent's page): the whole conversation,
   newest at the bottom, and a box to send it a message (typed in now, or queued
   until its turn ends).
