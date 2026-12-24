@@ -601,12 +601,14 @@ func joinPendingLaunches() bool {
 	if err != nil {
 		return false
 	}
-	var live []daemon.LiveCandidate
+	var live struct {
+		Sessions []daemon.LiveCandidate `json:"sessions"`
+	}
 	if json.Unmarshal(raw, &live) != nil {
 		return false
 	}
-	candidates := make(map[string]bool, len(live))
-	for _, candidate := range live {
+	candidates := make(map[string]bool, len(live.Sessions))
+	for _, candidate := range live.Sessions {
 		candidates[candidate.SessionID] = candidate.OnBoard
 	}
 	joined := false
