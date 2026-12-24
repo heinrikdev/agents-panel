@@ -55,6 +55,7 @@ class DeviceBattery {
   final _samples = <(DateTime, int)>[];
 
   void start() {
+    if (Platform.isWindows) return;
     unawaited(_read());
     Timer.periodic(const Duration(seconds: 30), (_) => _read());
   }

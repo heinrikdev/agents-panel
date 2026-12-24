@@ -89,3 +89,24 @@ app, `Agents-Panel.dmg` with `dmg/`'s installer). On every push to `main`,
 `.github/workflows/panel.yml` runs it on a self-hosted runner on the Mac
 (label `agents-panel`, in `~/actions-runner/agents-panel`, a LaunchAgent) and
 publishes a release with the DMG and the APK, keeping the last five.
+
+### Windows 11 (x64)
+
+Extract the full `Agents-Panel-Windows-x64.zip` and open `agents_panel.exe` while
+your local `agentctl serve` is running under the same Windows account. The
+bundle includes the Flutter files, `deck-extras.exe`, and the Visual C++ runtime
+DLLs. Keep them together. Leave `deviceAddr` empty if you only use the panel
+locally.
+
+The panel reads the Windows daemon through its Unix socket using the Go
+helper. The socket defaults to `%LOCALAPPDATA%\agents-deck\agentd.sock` and
+respects `AGENTSTERM_HOME`. The helper reads CPU, memory and free disk through
+Windows APIs. Claude limits come from the daemon when it has a report.
+The Windows panel shows agents already on the deck. Agent creation, session
+resumption and chat controls are deferred.
+
+To build on Windows, install Flutter 3.50.1, Go and Visual Studio with the
+**Desktop development with C++** workload. From the repository root, run
+`./clients/android/tool/build-windows.ps1`. It checks the Windows socket against
+an isolated demo and puts the complete ZIP in `dist/`. The **Agents Panel for
+Windows** workflow runs the same build on a Windows runner.

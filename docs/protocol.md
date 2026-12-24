@@ -27,6 +27,10 @@ mutating request whose `Origin` is not that host.
 
 ## Endpoints
 
+The Windows Agents Panel reads `GET /v1/state` through a bundled Go helper.
+The helper connects to the same private Unix socket as `agentctl` and returns
+the response and Windows machine metrics to the panel over its stdout pipe.
+
 | method | path | body | result |
 |---|---|---|---|
 | GET | `/v1/state` | – | `State` |

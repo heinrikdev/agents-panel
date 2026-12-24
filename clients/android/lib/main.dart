@@ -13,6 +13,7 @@ import 'extras.dart';
 import 'new_agent.dart';
 import 'sessions.dart';
 import 'tunnel.dart';
+import 'windows_agents.dart';
 
 /// The app's private files: on Android MainActivity writes them from intent
 /// extras; on the iPhone they're copied into Documents with
@@ -38,23 +39,33 @@ void main() {
   WidgetsFlutterBinding.ensureInitialized();
   // Kiosk: no status bar, no navigation bar (an edge swipe shows them for a
   // moment).
-  SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  if (!Platform.isWindows) {
+    SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
+  }
   // Landscape either way up, by the sensor: the manifest's sensorLandscape
   // (Flutter's landscapeLeft/Right would obey the rotation lock instead).
   // On the Mac itself (the panel app): agentctl's and deck-extras' unix
   // sockets. On the tablet: the deck over USB or Wi-Fi with its certificate.
   final (AgentsConfig?, String?) Function() load;
   int Function()? extrasPort;
-  if (Platform.isMacOS) {
+  if (Platform.isWindows) {
+    load = () => (null, null);
+  } else if (Platform.isMacOS) {
     load = localAgentsConfig;
   } else {
     final route = DeckRoute()..start();
     load = route.load;
     extrasPort = () => route.extrasPort;
   }
-  final extras = ExtrasClient(load, port: extrasPort)..start();
-  final source = TabletAgentsClient(loadConfig: load, extras: extras);
-  DeckCompactor(source).start();
+  final extras = ExtrasClient(load, port: extrasPort);
+  final AgentsSource source;
+  if (Platform.isWindows) {
+    source = WindowsAgentsSource(extras.extras);
+  } else {
+    extras.start();
+    source = TabletAgentsClient(loadConfig: load, extras: extras);
+    DeckCompactor(source).start();
+  }
   if (Platform.isAndroid) DoneAlert(source).start();
   final battery = DeviceBattery()..start();
   runApp(TabletDeck(source: source, extras: extras, battery: battery));
@@ -405,38 +416,32 @@ class _TabletDeckState extends State<TabletDeck> {
                                 // Claude in a folder of ~/projetos.
                                 // "chat" on an agent's page: its whole
                                 // conversation, and send it messages.
-                                onChat: _openChat,
+                                onChat: Platform.isWindows ? null : _openChat,
                                 // Tap the name on an agent's page.
-                                onRename: _openRename,
-                                // On the Mac: 1-9 on the first nine tiles,
-                                // and the keys 1-9 open them.
-                                tileNumberStyle: Platform.isMacOS
-                                    ? const TextStyle(
-                                        fontFamily: 'PPNeueMachina',
-                                        fontWeight: FontWeight.w800,
-                                        fontSize: 26,
-                                        color: DeckHud.dim,
-                                        height: 1,
-                                        // Not the deck text's Roboto Mono
-                                        // weight axis: on a static font it
-                                        // falls back to the system's.
-                                        fontVariations: [],
-                                      )
+                                onRename: Platform.isWindows
+                                    ? null
+                                    : _openRename,
+                                tileNumberStyle:
+                                    Platform.isMacOS || Platform.isWindows
+                                    ? DeckHud.rm(26, DeckHud.dim, weight: 800)
                                     : null,
                                 // A free cell: tap for a new agent (a
                                 // folder starts it), hold to continue a
                                 // session.
-                                newAgent: (slot, close) => NewAgentPicker(
-                                  client: extras,
-                                  source: source,
-                                  slot: slot,
-                                  onClose: close,
-                                ),
-                                continueSession: (slot, close) =>
-                                    SessionsPicker(
-                                      client: extras,
-                                      onClose: close,
-                                    ),
+                                newAgent: Platform.isWindows
+                                    ? null
+                                    : (slot, close) => NewAgentPicker(
+                                        client: extras,
+                                        source: source,
+                                        slot: slot,
+                                        onClose: close,
+                                      ),
+                                continueSession: Platform.isWindows
+                                    ? null
+                                    : (slot, close) => SessionsPicker(
+                                        client: extras,
+                                        onClose: close,
+                                      ),
                               ),
                             ),
                           ],
@@ -446,8 +451,8 @@ class _TabletDeckState extends State<TabletDeck> {
                         width: side,
                         child: MacPanel(
                           extras: extras.extras,
-                          onNewAgent: _openPicker,
-                          onContinue: _openSessions,
+                          onNewAgent: Platform.isWindows ? null : _openPicker,
+                          onContinue: Platform.isWindows ? null : _openSessions,
                         ),
                       ),
                     ],
@@ -485,22 +490,26 @@ class PairingCard extends StatelessWidget {
             style: DeckHud.rm(28, DeckHud.accent, weight: 700),
           ),
           const SizedBox(height: 24),
-          Text('not paired yet. on the mac, run:', style: body),
-          const SizedBox(height: 12),
-          Text(
-            'agentctl pair tablet --bundle FILE',
-            style: DeckHud.rm(17, DeckHud.accent),
-          ),
-          const SizedBox(height: 12),
-          Text(
-            'then send it with\n'
-            'adb shell am start -n dev.raiget.agentsdeck/.MainActivity '
-            '--es bundle "\$(base64 -i FILE)"',
-            style: body,
-          ),
-          if (problem case final p?) ...[
-            const SizedBox(height: 24),
-            Text(p, style: DeckHud.mono(size: 15, color: DeckHud.accent)),
+          if (Platform.isWindows)
+            Text(problem ?? 'Waiting for local agentctl…', style: body)
+          else ...[
+            Text('not paired yet. on the mac, run:', style: body),
+            const SizedBox(height: 12),
+            Text(
+              'agentctl pair tablet --bundle FILE',
+              style: DeckHud.rm(17, DeckHud.accent),
+            ),
+            const SizedBox(height: 12),
+            Text(
+              'then send it with\n'
+              'adb shell am start -n dev.raiget.agentsdeck/.MainActivity '
+              '--es bundle "\$(base64 -i FILE)"',
+              style: body,
+            ),
+            if (problem case final p?) ...[
+              const SizedBox(height: 24),
+              Text(p, style: DeckHud.mono(size: 15, color: DeckHud.accent)),
+            ],
           ],
         ],
       ),

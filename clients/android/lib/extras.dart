@@ -1085,7 +1085,7 @@ class MacPanel extends StatelessWidget {
               : null;
           final free = x?.diskFree, disk = x?.diskTotal;
           return _Panel(
-            title: 'MAC',
+            title: Platform.isWindows ? 'PC' : 'MAC',
             footer: _age(x),
             children: [
               _Meter(

@@ -17,9 +17,3 @@ dev_dependencies:
 
 flutter:
   uses-material-design: false
-  fonts:
-    # Raiget's landing font, for the tile numbers in the Mac panel.
-    - family: PPNeueMachina
-      fonts:
-        - asset: fonts/PPNeueMachina-Ultrabold.otf
-          weight: 800
