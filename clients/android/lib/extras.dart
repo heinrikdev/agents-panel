@@ -183,10 +183,21 @@ class Usage {
 /// Polls deck-extras every few seconds, with the tablet's own pairing
 /// certificate, over the same route as the deck (USB cable or Wi-Fi).
 class ExtrasClient {
-  ExtrasClient(this.loadConfig, {int Function()? port})
-    : _port = port ?? (() => ExtrasClient.port);
+  ExtrasClient(
+    this.loadConfig, {
+    int Function()? port,
+    this.localRequest,
+    this.onLocalChange,
+  }) : _port = port ?? (() => ExtrasClient.port);
 
   final (AgentsConfig?, String?) Function() loadConfig;
+  final Future<Object?> Function(
+    String path,
+    Map<String, String>? query,
+    Map<String, Object?>? body,
+  )?
+  localRequest;
+  final Future<void> Function()? onLocalChange;
 
   /// deck-extras' port on the deck's host for the current route (another
   /// one through the tunnel's bridge).
@@ -234,15 +245,7 @@ class ExtrasClient {
   /// `GET /v1/projects`: the folders of ~/projetos, most recently changed
   /// first.
   Future<List<Project>> projects() async {
-    final (cfg, why) = loadConfig();
-    if (cfg == null) throw StateError(why ?? 'not paired');
-    final req = await _clientFor(cfg)
-        .getUrl(cfg.url.replace(port: _port(), path: '/v1/projects'))
-        .timeout(const Duration(seconds: 5));
-    final res = await req.close().timeout(const Duration(seconds: 5));
-    final body = await res.transform(utf8.decoder).join();
-    if (res.statusCode != 200) throw StateError('HTTP ${res.statusCode}');
-    final j = jsonDecode(body);
+    final j = await _get('/v1/projects');
     return [
       if (j is Map && j['projects'] is List)
         for (final p in j['projects'] as List)
@@ -275,6 +278,7 @@ class ExtrasClient {
 
   /// `GET <path>` on deck-extras, decoded.
   Future<Object?> _get(String path, [Map<String, String>? query]) async {
+    if (localRequest case final request?) return request(path, query, null);
     final (cfg, why) = loadConfig();
     if (cfg == null) throw StateError(why ?? 'not paired');
     final req = await _clientFor(
@@ -292,6 +296,13 @@ class ExtrasClient {
     Map<String, Object?> body,
   ) async {
     try {
+      if (localRequest case final request?) {
+        final result = await request(path, null, body);
+        return (
+          result is Map && result['id'] is String ? result['id'] as String : '',
+          null,
+        );
+      }
       final (cfg, why) = loadConfig();
       if (cfg == null) return (null, why ?? 'not paired');
       final req = await _clientFor(
@@ -355,7 +366,11 @@ class ExtrasClient {
   /// whose usage the panel shows).
   Future<String?> useAccount(String id) async {
     final (_, err) = await _post('/v1/accounts/use', {'id': id});
-    unawaited(_tick());
+    if (onLocalChange case final refresh?) {
+      await refresh();
+    } else {
+      unawaited(_tick());
+    }
     return err;
   }
 

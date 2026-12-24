@@ -57,12 +57,18 @@ void main() {
     load = route.load;
     extrasPort = () => route.extrasPort;
   }
-  final extras = ExtrasClient(load, port: extrasPort);
+  late final ExtrasClient extras;
   final AgentsSource source;
   if (Platform.isWindows) {
-    source = WindowsAgentsSource(extras.extras);
+    late final WindowsAgentsSource windows;
+    extras = ExtrasClient(
+      load,
+      localRequest: WindowsAgentsSource.request,
+      onLocalChange: () => windows.refresh(),
+    );
+    source = windows = WindowsAgentsSource(extras.extras);
   } else {
-    extras.start();
+    extras = ExtrasClient(load, port: extrasPort)..start();
     source = TabletAgentsClient(loadConfig: load, extras: extras);
     DeckCompactor(source).start();
   }
@@ -391,7 +397,9 @@ class _TabletDeckState extends State<TabletDeck> {
                           extras: extras.extras,
                           battery: widget.battery.battery,
                           onUse: extras.useAccount,
-                          onLogin: extras.loginAccount,
+                          onLogin: Platform.isWindows
+                              ? null
+                              : extras.loginAccount,
                         ),
                       ),
                       SizedBox.square(
@@ -416,7 +424,7 @@ class _TabletDeckState extends State<TabletDeck> {
                                 // Claude in a folder of ~/projetos.
                                 // "chat" on an agent's page: its whole
                                 // conversation, and send it messages.
-                                onChat: Platform.isWindows ? null : _openChat,
+                                onChat: _openChat,
                                 // Tap the name on an agent's page.
                                 onRename: Platform.isWindows
                                     ? null
@@ -428,20 +436,17 @@ class _TabletDeckState extends State<TabletDeck> {
                                 // A free cell: tap for a new agent (a
                                 // folder starts it), hold to continue a
                                 // session.
-                                newAgent: Platform.isWindows
-                                    ? null
-                                    : (slot, close) => NewAgentPicker(
-                                        client: extras,
-                                        source: source,
-                                        slot: slot,
-                                        onClose: close,
-                                      ),
-                                continueSession: Platform.isWindows
-                                    ? null
-                                    : (slot, close) => SessionsPicker(
-                                        client: extras,
-                                        onClose: close,
-                                      ),
+                                newAgent: (slot, close) => NewAgentPicker(
+                                  client: extras,
+                                  source: source,
+                                  slot: slot,
+                                  onClose: close,
+                                ),
+                                continueSession: (slot, close) =>
+                                    SessionsPicker(
+                                      client: extras,
+                                      onClose: close,
+                                    ),
                               ),
                             ),
                           ],
@@ -451,8 +456,8 @@ class _TabletDeckState extends State<TabletDeck> {
                         width: side,
                         child: MacPanel(
                           extras: extras.extras,
-                          onNewAgent: Platform.isWindows ? null : _openPicker,
-                          onContinue: Platform.isWindows ? null : _openSessions,
+                          onNewAgent: _openPicker,
+                          onContinue: _openSessions,
                         ),
                       ),
                     ],

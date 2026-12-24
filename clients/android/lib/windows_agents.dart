@@ -27,6 +27,35 @@ class WindowsAgentsSource implements AgentsSource {
   @override
   ValueListenable<AgentsSnapshot> get snapshot => _snapshot;
 
+  static String get _helper =>
+      '${File(Platform.resolvedExecutable).parent.path}${Platform.pathSeparator}deck-extras.exe';
+
+  static Future<Object?> request(
+    String path,
+    Map<String, String>? query,
+    Map<String, Object?>? body,
+  ) async {
+    final process = await Process.start(_helper, ['request']);
+    final response = process.stdout.transform(utf8.decoder).join();
+    final errors = process.stderr.drain<void>();
+    process.stdin.add(
+      utf8.encode(jsonEncode({'path': path, 'query': ?query, 'body': ?body})),
+    );
+    await process.stdin.close();
+    try {
+      final result = await response.timeout(const Duration(seconds: 20));
+      await errors;
+      final json = jsonDecode(result);
+      if (json case {'error': final String error}) {
+        throw StateError(error);
+      }
+      return json;
+    } on TimeoutException {
+      process.kill();
+      rethrow;
+    }
+  }
+
   @override
   Future<void> refresh() async {
     if (_busy || _closed) return;
@@ -96,7 +125,15 @@ class WindowsAgentsSource implements AgentsSource {
     String key,
   ) async => _unavailable;
   @override
-  Future<AgentsResult> focus(String agentId) async => _unavailable;
+  Future<AgentsResult> focus(String agentId) async {
+    try {
+      await request('/v1/focus', null, {'id': agentId});
+      return AgentsResult.ok;
+    } catch (e) {
+      return AgentsResult(AgentsResultKind.failed, '$e');
+    }
+  }
+
   @override
   Future<AgentsResult> interrupt(String agentId) async => _unavailable;
   @override

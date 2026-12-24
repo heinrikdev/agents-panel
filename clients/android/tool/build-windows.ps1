@@ -70,6 +70,16 @@ try {
     if (-not $connected -or -not $reply.extras.mac.mem.total -or -not $reply.extras.mac.disk.total -or $null -eq $reply.extras.mac.cpu) {
         throw 'Windows smoke test failed to read agents or PC metrics.'
     }
+    if ($null -eq $reply.extras.mac.worked.seconds -or -not $reply.extras.accounts) {
+        throw 'Windows smoke test failed to read work time or accounts.'
+    }
+    $request = Join-Path $fixture 'request.json'
+    '{"path":"/v1/projects"}' | Set-Content $request -Encoding ascii
+    $helper = Start-Process (Join-Path $release 'deck-extras.exe') -ArgumentList 'request' -Wait -PassThru -RedirectStandardInput $request -RedirectStandardOutput $capture
+    $projects = Get-Content $capture -Raw -Encoding utf8 | ConvertFrom-Json
+    if ($helper.ExitCode -ne 0 -or $projects.error -or -not ($projects.PSObject.Properties.Name -contains 'projects')) {
+        throw 'Windows smoke test failed to request the project picker data.'
+    }
 } finally {
     if ($daemon -and -not $daemon.HasExited) { Stop-Process -Id $daemon.Id }
     $env:AGENTSTERM_HOME = $previousData
@@ -83,8 +93,9 @@ Extract the entire ZIP and open agents_panel.exe.
 Start your existing agentctl serve in the same Windows user account.
 The panel reads its local Unix socket and displays agents, PC metrics and
 Claude limits when agentctl has received them. It needs no programming tools
-on the PC. Agent creation, chat and remote terminal controls are unavailable
-in this Windows release.
+on the PC. New agent and Continue a session open a Windows console.
+Chat reads Claude transcripts and sends to a verified idle Windows console.
+Claude Code or Codex must be installed and available on PATH to start them.
 '@
 Set-Content (Join-Path $release 'README.txt') $notes -Encoding ascii
 New-Item -ItemType Directory -Force $outputPath | Out-Null

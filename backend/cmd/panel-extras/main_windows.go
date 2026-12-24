@@ -3,9 +3,11 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"os"
@@ -63,27 +65,49 @@ func metrics() map[string]any {
 	return mac
 }
 
-func readState() (json.RawMessage, error) {
+func daemonRequest(method, path string, body any) (json.RawMessage, error) {
 	dialer := &net.Dialer{}
 	transport := &http.Transport{DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
 		return dialer.DialContext(ctx, "unix", paths.Socket())
 	}}
 	defer transport.CloseIdleConnections()
 	client := http.Client{Transport: transport, Timeout: 3 * time.Second}
-	res, err := client.Get("http://localhost/v1/state")
+	var payload io.Reader
+	if body != nil {
+		data, err := json.Marshal(body)
+		if err != nil {
+			return nil, err
+		}
+		payload = bytes.NewReader(data)
+	}
+	req, err := http.NewRequest(method, "http://localhost"+path, payload)
+	if err != nil {
+		return nil, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	res, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
+	if res.StatusCode < 200 || res.StatusCode >= 300 {
+		var detail struct{ Error string }
+		if json.NewDecoder(res.Body).Decode(&detail) == nil && detail.Error != "" {
+			return nil, fmt.Errorf("%s", detail.Error)
+		}
 		return nil, fmt.Errorf("agentctl returned HTTP %d", res.StatusCode)
+	}
+	if res.StatusCode == http.StatusNoContent {
+		return nil, nil
 	}
 	var state json.RawMessage
 	err = json.NewDecoder(res.Body).Decode(&state)
 	return state, err
 }
 
-func claudeUsage(state json.RawMessage) map[string]any {
+func accountUsage(state json.RawMessage, kind, name string) map[string]any {
 	var view struct {
 		Limits []model.Limits `json:"limits"`
 	}
@@ -91,14 +115,14 @@ func claudeUsage(state json.RawMessage) map[string]any {
 	var latest *model.Limits
 	for i := range view.Limits {
 		limit := &view.Limits[i]
-		if limit.Tool == "claude" && (latest == nil || limit.AsOf.After(latest.AsOf)) {
+		if limit.Tool == kind && (limit.Account == name || limit.Account == "") && (latest == nil || limit.AsOf.After(latest.AsOf)) {
 			latest = limit
 		}
 	}
 	if latest == nil {
-		return nil
+		return map[string]any{"kind": kind}
 	}
-	ai := map[string]any{"kind": "claude", "plan": latest.Plan}
+	ai := map[string]any{"kind": kind, "plan": latest.Plan}
 	if !latest.AsOf.IsZero() {
 		ai["asOf"] = latest.AsOf.Unix()
 	}
@@ -112,8 +136,10 @@ func claudeUsage(state json.RawMessage) map[string]any {
 			usage["resetsAt"] = window.ResetsAt
 		}
 		switch {
-		case window.ID == "seven_day":
+		case window.ID == "seven_day" || (kind == "codex" && window.Minutes == 7*24*60):
 			ai["week"] = usage
+		case window.ID == "five_hour" || (kind == "codex" && window.Minutes == 300):
+			ai["session"] = usage
 		case window.Model != "":
 			usage["name"] = window.Model
 			models = append(models, usage)
@@ -124,8 +150,16 @@ func claudeUsage(state json.RawMessage) map[string]any {
 }
 
 func main() {
-	state, err := readState()
-	reply := map[string]any{"extras": map[string]any{"mac": metrics(), "ai": claudeUsage(state)}}
+	if len(os.Args) > 1 && os.Args[1] == "request" {
+		runRequest()
+		return
+	}
+	state, err := daemonRequest("GET", "/v1/state", nil)
+	mac := metrics()
+	if worked := workedToday(); worked != nil {
+		mac["worked"] = worked
+	}
+	reply := map[string]any{"extras": panelExtras(state, mac)}
 	if err != nil {
 		reply["problem"] = "Could not connect to the local agentctl service. Run agentctl serve."
 	} else {

@@ -105,8 +105,12 @@ Windows APIs. To show Claude limits, open the local web dashboard and enable
 **Settings → Agents → Report usage from every Claude session**. Reopen the
 Claude session if it was already running. The panel shows the next report
 that Claude sends to the daemon.
-The Windows panel shows agents already on the deck. Agent creation, session
-resumption and chat controls are deferred.
+The Windows panel can start Claude Code or Codex in a console and resume
+saved Claude sessions. Install the corresponding CLI on PATH. The project
+picker uses `AGENTS_PANEL_PROJECTS` when set and otherwise looks under
+`projetos` or `Projects` in the Windows profile. Chat can send to an idle
+Claude console when Claude reports the session and its process. Worked today
+counts overlapping Claude conversation intervals once.
 
 To build on Windows, install Flutter 3.50.1, Go and Visual Studio with the
 **Desktop development with C++** workload. From the repository root, run
