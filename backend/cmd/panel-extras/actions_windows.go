@@ -24,6 +24,7 @@ import (
 	"encoding/hex"
 	"github.com/brushknight/agents-deck/backend/internal/accounts"
 	"github.com/brushknight/agents-deck/backend/internal/claude"
+	"github.com/brushknight/agents-deck/backend/internal/daemon"
 	"github.com/brushknight/agents-deck/backend/internal/paths"
 	"github.com/brushknight/agents-deck/backend/internal/store"
 )
@@ -103,7 +104,7 @@ func selectedAccount() string {
 
 func selectAccount(id string) error {
 	if id == "codex" {
-		if _, err := exec.LookPath("codex"); err != nil {
+		if daemon.LookPathLogin("codex") == "" {
 			return errors.New("Codex is unavailable in this Windows account")
 		}
 	} else if _, ok := accounts.Find(strings.TrimPrefix(id, "claude:")); !strings.HasPrefix(id, "claude:") || !ok {
@@ -120,8 +121,8 @@ func psLiteral(s string) string { return "'" + strings.ReplaceAll(s, "'", "''") 
 // Start a separate console. Arguments are PowerShell literals, including
 // paths and session IDs, so a project name cannot become a shell command.
 func openTerminal(cwd, tool string, account accounts.Account, args ...string) error {
-	executable, err := exec.LookPath(tool)
-	if err != nil {
+	executable := daemon.LookPathLogin(tool)
+	if executable == "" {
 		return fmt.Errorf("%s is unavailable in this Windows account", tool)
 	}
 	script := "& " + psLiteral(executable)
@@ -136,14 +137,42 @@ func openTerminal(cwd, tool string, account accounts.Account, args ...string) er
 	for i, word := range words {
 		binary.LittleEndian.PutUint16(data[i*2:], word)
 	}
-	cmd := exec.Command("powershell.exe", "-NoProfile", "-NoExit", "-EncodedCommand", base64.StdEncoding.EncodeToString(data))
-	cmd.Dir = cwd
-	cmd.Env = claude.ConfigEnv(os.Environ(), account.ConfigDir())
-	cmd.SysProcAttr = &syscall.SysProcAttr{CreationFlags: 0x00000010} // CREATE_NEW_CONSOLE
-	if err := cmd.Start(); err != nil {
+	powershell, err := exec.LookPath("powershell.exe")
+	if err != nil {
 		return err
 	}
-	return cmd.Process.Release()
+	app, err := syscall.UTF16PtrFromString(powershell)
+	if err != nil {
+		return err
+	}
+	command, err := syscall.UTF16PtrFromString(syscall.EscapeArg(powershell) +
+		" -NoProfile -NoExit -EncodedCommand " + base64.StdEncoding.EncodeToString(data))
+	if err != nil {
+		return err
+	}
+	dir, err := syscall.UTF16PtrFromString(cwd)
+	if err != nil {
+		return err
+	}
+	env := claude.ConfigEnv(os.Environ(), account.ConfigDir())
+	sort.Slice(env, func(i, j int) bool {
+		return strings.ToUpper(env[i]) < strings.ToUpper(env[j])
+	})
+	block := utf16.Encode([]rune(strings.Join(env, "\x00") + "\x00\x00"))
+	// Let Windows supply console handles. os/exec supplies NUL handles
+	// when its streams are unset, which breaks interactive Claude input.
+	var startup syscall.StartupInfo
+	startup.Cb = uint32(unsafe.Sizeof(startup))
+	var process syscall.ProcessInformation
+	const createNewConsole = 0x00000010
+	if err := syscall.CreateProcess(app, command, nil, nil, false,
+		createNewConsole|syscall.CREATE_UNICODE_ENVIRONMENT, &block[0], dir,
+		&startup, &process); err != nil {
+		return err
+	}
+	_ = syscall.CloseHandle(process.Thread)
+	_ = syscall.CloseHandle(process.Process)
+	return nil
 }
 
 type transcriptLine struct {
@@ -295,20 +324,14 @@ func handle(r request) (any, error) {
 		}
 		account, _ := accounts.Find(strings.TrimPrefix(id, "claude:"))
 		sid := store.NewUUID()
-		if err := openTerminal(path, "claude", account, "--session-id", sid); err != nil {
-			return nil, err
-		}
-		return watchSession(sid), nil
+		return launchClaude(path, account, "--session-id", sid)
 	case "/v1/resume":
 		for _, s := range listSessions("", "", accounts.List()) {
 			if s.ID == r.Body.ID {
 				if err := ensureClosed(s); err != nil {
 					return nil, err
 				}
-				if err := openTerminal(s.Cwd, "claude", s.account, "--resume", s.ID); err != nil {
-					return nil, err
-				}
-				return watchSession(s.ID), nil
+				return launchClaude(s.Cwd, s.account, "--resume", s.ID)
 			}
 		}
 		return nil, errors.New("session not found")
@@ -377,7 +400,7 @@ func panelExtras(state json.RawMessage, mac map[string]any) map[string]any {
 	for _, account := range accounts.List() {
 		add("claude:"+account.Name, "claude", account.Name, account.Color)
 	}
-	if _, err := exec.LookPath("codex"); err == nil {
+	if daemon.LookPathLogin("codex") != "" {
 		add("codex", "codex", "", "ink")
 	}
 	return map[string]any{"mac": mac, "ai": ai, "accounts": view}
@@ -545,15 +568,70 @@ func ensureClosed(s savedSession) error {
 	return nil
 }
 
-func watchSession(sid string) map[string]any {
-	path := "/v1/live/" + url.PathEscape(sid) + "/add"
-	for i := 0; i < 5; i++ {
-		if _, err := daemonRequest("POST", path, nil); err == nil {
-			sum := sha256.Sum256([]byte("claude-live:" + sid))
-			return map[string]any{"id": "l" + hex.EncodeToString(sum[:])[:5]}
-		}
-		time.Sleep(time.Second)
+func pendingLaunches() string {
+	return filepath.Join(paths.Data(), "panel-launches")
+}
+
+func launchClaude(cwd string, account accounts.Account, flag, sid string) (map[string]any, error) {
+	dir := pendingLaunches()
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return nil, err
 	}
-	// The terminal may still be accepting Claude's workspace-trust prompt.
-	return map[string]any{"id": ""}
+	marker := filepath.Join(dir, sid)
+	if err := os.WriteFile(marker, nil, 0600); err != nil {
+		return nil, err
+	}
+	if err := openTerminal(cwd, "claude", account, flag, sid); err != nil {
+		_ = os.Remove(marker)
+		return nil, err
+	}
+	sum := sha256.Sum256([]byte("claude-live:" + sid))
+	return map[string]any{"id": "l" + hex.EncodeToString(sum[:])[:5]}, nil
+}
+
+// Claude may wait for workspace trust before appearing in live discovery.
+// Keep checking on refresh, even when the daemon uses manual session discovery.
+func joinPendingLaunches() bool {
+	dir := pendingLaunches()
+	entries, _ := os.ReadDir(dir)
+	if len(entries) == 0 {
+		return false
+	}
+	raw, err := daemonRequest("GET", "/v1/live", nil)
+	if err != nil {
+		return false
+	}
+	var live []daemon.LiveCandidate
+	if json.Unmarshal(raw, &live) != nil {
+		return false
+	}
+	candidates := make(map[string]bool, len(live))
+	for _, candidate := range live {
+		candidates[candidate.SessionID] = candidate.OnBoard
+	}
+	joined := false
+	for _, entry := range entries {
+		info, err := entry.Info()
+		if err != nil || !info.Mode().IsRegular() {
+			continue
+		}
+		sid := entry.Name()
+		marker := filepath.Join(dir, sid)
+		if time.Since(info.ModTime()) > 30*time.Minute {
+			_ = os.Remove(marker)
+			continue
+		}
+		onBoard, found := candidates[sid]
+		if !found {
+			continue
+		}
+		if !onBoard {
+			if _, err := daemonRequest("POST", "/v1/live/"+url.PathEscape(sid)+"/add", nil); err != nil {
+				continue
+			}
+			joined = true
+		}
+		_ = os.Remove(marker)
+	}
+	return joined
 }

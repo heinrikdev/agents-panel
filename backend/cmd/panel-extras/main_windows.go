@@ -155,6 +155,9 @@ func main() {
 		return
 	}
 	state, err := daemonRequest("GET", "/v1/state", nil)
+	if err == nil && joinPendingLaunches() {
+		state, err = daemonRequest("GET", "/v1/state", nil)
+	}
 	mac := metrics()
 	if worked := workedToday(); worked != nil {
 		mac["worked"] = worked
