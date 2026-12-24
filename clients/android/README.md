@@ -101,7 +101,10 @@ locally.
 The panel reads the Windows daemon through its Unix socket using the Go
 helper. The socket defaults to `%LOCALAPPDATA%\agents-deck\agentd.sock` and
 respects `AGENTSTERM_HOME`. The helper reads CPU, memory and free disk through
-Windows APIs. Claude limits come from the daemon when it has a report.
+Windows APIs. To show Claude limits, open the local web dashboard and enable
+**Settings → Agents → Report usage from every Claude session**. Reopen the
+Claude session if it was already running. The panel shows the next report
+that Claude sends to the daemon.
 The Windows panel shows agents already on the deck. Agent creation, session
 resumption and chat controls are deferred.
 

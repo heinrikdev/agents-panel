@@ -784,6 +784,9 @@ class AiPanel extends StatelessWidget {
                 ? 'no active login'
                 : 'usage at ${_hhmm(x.aiAsOf!)}';
           }
+          if (Platform.isWindows && x?.aiAsOf == null) {
+            footer = 'enable usage reports in agentctl settings';
+          }
           final accounts = x?.accounts ?? const <Account>[];
           final active = accounts.where((a) => a.active).firstOrNull;
           final switcher = onUse != null && accounts.isNotEmpty
